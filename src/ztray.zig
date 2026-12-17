@@ -1,13 +1,15 @@
 //! System tray icon + context menu: macOS NSStatusItem, Win32 Shell_NotifyIcon, Linux StatusNotifierItem.
 //!
 //! Types (`Item`, `Menu`, `Shortcut`, etc.) are re-exported from **zmenu** — identical types across both modules.
-//! Call [`pumpEvents`] each frame; on Linux it dispatches the shared D-Bus connection.
+//! Drive native events either with [`pumpEvents`] each frame, or block in [`waitEvents`] and
+//! interrupt it from other threads with [`wake`].
 //!
 //! ## Threading
 //!
-//! Call `installTrayIcon`, `setTrayMenu`, `pollTrayActionId`, `pumpEvents`, and `shutdownTray`
-//! on the owning UI thread. The native backends share mutable process-global state and are not
-//! safe for concurrent calls.
+//! Call `installTrayIcon`, `setTrayMenu`, `setTrayIcon`, `setTrayTooltip`, `pollTrayActionId`,
+//! `pumpEvents`, `waitEvents`, and `shutdownTray` on the owning UI thread. The native backends
+//! share mutable process-global state and are not safe for concurrent calls. [`wake`] is the
+//! only function that may be called from any thread.
 const std = @import("std");
 const builtin = @import("builtin");
 
@@ -17,6 +19,7 @@ pub const ActionId = zmenu.ActionId;
 pub const ShortcutKey = zmenu.ShortcutKey;
 pub const Shortcut = zmenu.Shortcut;
 pub const Item = zmenu.Item;
+pub const Submenu = zmenu.Submenu;
 pub const Menu = zmenu.Menu;
 pub const TrayMenu = zmenu.Menu;
 
@@ -28,11 +31,30 @@ pub const TrayIconOptions = struct {
     icon_file: ?[]const u8 = null,
     linux_icon_name: ?[]const u8 = null,
     windows_hwnd: ?*anyopaque = null,
+    /// macOS: mark the image as a template so AppKit tints it for light and dark menu bars.
+    /// Ignored on Windows and Linux.
+    template: bool = false,
+};
+
+/// A replacement icon for [`setTrayIcon`]. Sources are tried as in [`TrayIconOptions`]: PNG first,
+/// then `icon_file` (macOS image file, Windows `.ico`); Linux uses `linux_icon_name` and/or the PNG.
+pub const TrayIcon = struct {
+    icon_png: ?[]const u8 = null,
+    icon_file: ?[]const u8 = null,
+    linux_icon_name: ?[]const u8 = null,
+    /// macOS template image; ignored elsewhere.
+    template: bool = false,
 };
 
 pub const InstallTrayIconError = error{ TrayInstallFailed, TrayAlreadyInstalled, OutOfMemory, InvalidWtf8 };
 pub const SetTrayMenuError = error{ OutOfMemory, MenuInstallFailed, ActionIdOutOfRange, DBusUnavailable, InvalidWtf8, MenuTooLarge };
+/// `TrayNotInstalled`: no tray icon is installed. `TrayIconFailed`: the icon could not be loaded or
+/// decoded; the previous icon stays.
+pub const SetTrayIconError = error{ TrayNotInstalled, TrayIconFailed, OutOfMemory, InvalidWtf8 };
+pub const SetTrayTooltipError = error{ TrayNotInstalled, OutOfMemory, InvalidWtf8 };
 
+/// Handles pending native events without waiting for new ones (macOS waits up to 50 ms for the
+/// first). Call each frame when an external loop drives the application.
 pub fn pumpEvents() void {
     switch (builtin.os.tag) {
         .linux => linuxPumpDBus(),
@@ -42,9 +64,58 @@ pub fn pumpEvents() void {
     }
 }
 
+/// Blocks until a native event arrives, [`wake`] is called, or `timeout_ms` elapses (`null` waits
+/// without limit), then handles every pending native event before returning. Call on the owning UI
+/// thread instead of a `pumpEvents` + sleep loop, so an idle tray does not wake the CPU.
+///
+/// macOS runs the AppKit event loop, which also services run-loop sources and the main dispatch
+/// queue. While a tray menu is open, AppKit tracks it in its own loop; a wake is delivered after the
+/// menu closes.
+pub fn waitEvents(timeout_ms: ?u32) void {
+    switch (builtin.os.tag) {
+        .macos => macos.waitEvents(timeout_ms),
+        .windows => winWaitEvents(timeout_ms),
+        .linux => linuxWaitEvents(timeout_ms),
+        else => {},
+    }
+}
+
+/// Makes a current or the next [`waitEvents`] call return. Safe from any thread at any time.
+/// Several calls before the loop runs coalesce into one wakeup. macOS and Windows: a no-op before
+/// `installTrayIcon` (macOS: before an `NSApplication` exists) and after `shutdownTray`; Linux keeps
+/// the wakeup for the next `waitEvents` call.
+pub fn wake() void {
+    switch (builtin.os.tag) {
+        .macos => macos.wake(),
+        .windows => winWake(),
+        .linux => linuxWake(),
+        else => {},
+    }
+}
+
+/// Replaces the icon of the installed tray without reinstalling it.
+pub fn setTrayIcon(allocator: std.mem.Allocator, icon: TrayIcon) SetTrayIconError!void {
+    switch (builtin.os.tag) {
+        .macos => return macos.setTrayIcon(allocator, icon),
+        .windows => return winSetTrayIcon(allocator, icon),
+        .linux => return linuxSetTrayIcon(allocator, icon),
+        else => return error.TrayNotInstalled,
+    }
+}
+
+/// Replaces the tooltip (Linux: the StatusNotifierItem `Title` and `ToolTip`). Windows truncates to 127 UTF-16 units.
+pub fn setTrayTooltip(allocator: std.mem.Allocator, tooltip: []const u8) SetTrayTooltipError!void {
+    switch (builtin.os.tag) {
+        .macos => return macos.setTrayTooltip(allocator, tooltip),
+        .windows => return winSetTrayTooltip(tooltip),
+        .linux => return linuxSetTrayTooltip(allocator, tooltip),
+        else => return error.TrayNotInstalled,
+    }
+}
+
 pub fn installTrayIcon(allocator: std.mem.Allocator, options: TrayIconOptions) InstallTrayIconError!void {
     switch (builtin.os.tag) {
-        .macos => return macos.installTrayIcon(allocator, options.tooltip, options.icon_file, options.icon_png),
+        .macos => return macos.installTrayIcon(allocator, options.tooltip, options.icon_file, options.icon_png, options.template),
         .windows => return winInstallTrayIcon(allocator, @ptrCast(options.windows_hwnd orelse null), options.tooltip, options.icon_file, options.icon_png),
         .linux => {
             if (options.linux_icon_name == null and options.icon_file != null) {
@@ -127,20 +198,33 @@ pub const windows = struct {
 // ── macOS tray ────────────────────────────────────────────────────────────────
 
 const macos = struct {
-    extern fn ZTrayMacOSTrayInstall(tooltip: [*:0]const u8, icon_path_utf8_or_null: ?[*:0]const u8, png_bytes: ?[*]const u8, png_len: usize) bool;
+    extern fn ZTrayMacOSTrayInstall(tooltip: [*:0]const u8, icon_path_utf8_or_null: ?[*:0]const u8, png_bytes: ?[*]const u8, png_len: usize, template_image: bool) bool;
+    extern fn ZTrayMacOSTraySetIcon(icon_path_utf8_or_null: ?[*:0]const u8, png_bytes: ?[*]const u8, png_len: usize, template_image: bool) bool;
+    extern fn ZTrayMacOSTraySetTooltip(tooltip: [*:0]const u8) bool;
     extern fn ZTrayMacOSTrayBeginMenuUpdate() bool;
     extern fn ZTrayMacOSTrayCommitMenuUpdate() bool;
     extern fn ZTrayMacOSTrayCancelMenuUpdate() void;
-    extern fn ZTrayMacOSTrayAddItem(title: [*:0]const u8, action_id: c_int, key: [*:0]const u8, modifiers: u32, enabled: bool) callconv(.c) bool;
+    extern fn ZTrayMacOSTrayAddItem(title: [*:0]const u8, action_id: c_int, key: [*:0]const u8, modifiers: u32, enabled: bool, checked: bool) callconv(.c) bool;
     extern fn ZTrayMacOSTrayAddSeparator() callconv(.c) bool;
+    extern fn ZTrayMacOSTrayBeginSubmenu(title: [*:0]const u8, enabled: bool) callconv(.c) bool;
+    extern fn ZTrayMacOSTrayEndSubmenu() callconv(.c) bool;
     extern fn ZTrayMacOSTrayPollAction() c_int;
     extern fn ZTrayMacOSTrayShutdown() void;
     extern fn ZTrayMacOSPumpEventsTimeoutMs(ms: c_uint) void;
+    extern fn ZTrayMacOSWaitEvents(timeout_ms: c_longlong) void;
+    extern fn ZTrayMacOSWake() void;
 
     var active: std.atomic.Value(bool) = .init(false);
 
-    pub fn installTrayIcon(allocator: std.mem.Allocator, tooltip: []const u8, icon_file: ?[]const u8, icon_png: ?[]const u8) InstallTrayIconError!void {
-        if (!@This().active.swap(true, .acq_rel)) {} else return error.TrayAlreadyInstalled;
+    const tray_builder: zmenu.internal.macos_menu.MenuBuilder = .{
+        .add_item = ZTrayMacOSTrayAddItem,
+        .add_separator = ZTrayMacOSTrayAddSeparator,
+        .begin_submenu = ZTrayMacOSTrayBeginSubmenu,
+        .end_submenu = ZTrayMacOSTrayEndSubmenu,
+    };
+
+    pub fn installTrayIcon(allocator: std.mem.Allocator, tooltip: []const u8, icon_file: ?[]const u8, icon_png: ?[]const u8, template: bool) InstallTrayIconError!void {
+        if (@This().active.swap(true, .acq_rel)) return error.TrayAlreadyInstalled;
         errdefer _ = @This().active.store(false, .release);
 
         const tip_z = try allocator.dupeSentinel(u8, tooltip, 0);
@@ -150,37 +234,33 @@ const macos = struct {
         const png = icon_png orelse "";
         const png_ptr: ?[*]const u8 = if (png.len > 0) png.ptr else null;
 
-        if (!ZTrayMacOSTrayInstall(tip_z.ptr, if (icon_z) |z| z.ptr else null, png_ptr, png.len)) {
+        if (!ZTrayMacOSTrayInstall(tip_z.ptr, if (icon_z) |z| z.ptr else null, png_ptr, png.len, template)) {
             _ = @This().active.store(false, .release);
             return error.TrayInstallFailed;
         }
+    }
+
+    pub fn setTrayIcon(allocator: std.mem.Allocator, icon: TrayIcon) SetTrayIconError!void {
+        if (!@This().active.load(.acquire)) return error.TrayNotInstalled;
+        const icon_z: ?[:0]u8 = if (icon.icon_file) |p| try allocator.dupeSentinel(u8, p, 0) else null;
+        defer if (icon_z) |z| allocator.free(z);
+        const png = icon.icon_png orelse "";
+        if (!ZTrayMacOSTraySetIcon(if (icon_z) |z| z.ptr else null, if (png.len > 0) png.ptr else null, png.len, icon.template))
+            return error.TrayIconFailed;
+    }
+
+    pub fn setTrayTooltip(allocator: std.mem.Allocator, tooltip: []const u8) SetTrayTooltipError!void {
+        if (!@This().active.load(.acquire)) return error.TrayNotInstalled;
+        const tip_z = try allocator.dupeSentinel(u8, tooltip, 0);
+        defer allocator.free(tip_z);
+        if (!ZTrayMacOSTraySetTooltip(tip_z.ptr)) return error.TrayNotInstalled;
     }
 
     pub fn setTrayMenu(allocator: std.mem.Allocator, menu: TrayMenu) SetTrayMenuError!void {
         if (!@This().active.load(.acquire)) return error.MenuInstallFailed;
         if (!ZTrayMacOSTrayBeginMenuUpdate()) return error.MenuInstallFailed;
         errdefer ZTrayMacOSTrayCancelMenuUpdate();
-        for (menu.items) |item| {
-            switch (item) {
-                .separator => {
-                    if (!ZTrayMacOSTrayAddSeparator()) return error.MenuInstallFailed;
-                },
-                .action => |action| {
-                    const item_title = try allocator.dupeSentinel(u8, action.title, 0);
-                    defer allocator.free(item_title);
-                    var key_buf: [2]u8 = undefined;
-                    const key_empty = [_:0]u8{0};
-                    const key_z: [*:0]const u8 = if (action.shortcut) |sc| blk: {
-                        key_buf[0] = sc.key.keyEquivalentByte();
-                        key_buf[1] = 0;
-                        break :blk key_buf[0..1 :0];
-                    } else key_empty[0..0 :0];
-                    const modifiers = if (action.shortcut) |sc| zmenu.modifierMask(sc) else 0;
-                    if (!ZTrayMacOSTrayAddItem(item_title.ptr, action.action_id, key_z, modifiers, action.enabled))
-                        return error.MenuInstallFailed;
-                },
-            }
-        }
+        try zmenu.internal.macos_menu.addItems(allocator, menu.items, tray_builder);
         if (!ZTrayMacOSTrayCommitMenuUpdate()) return error.MenuInstallFailed;
     }
 
@@ -194,6 +274,12 @@ const macos = struct {
     }
     pub fn pump() void {
         ZTrayMacOSPumpEventsTimeoutMs(50);
+    }
+    pub fn waitEvents(timeout_ms: ?u32) void {
+        ZTrayMacOSWaitEvents(if (timeout_ms) |t| t else -1);
+    }
+    pub fn wake() void {
+        ZTrayMacOSWake();
     }
 };
 
@@ -216,6 +302,8 @@ const WCHAR = u16;
 const MF_STRING: UINT = 0x0000;
 const MF_SEPARATOR: UINT = 0x0800;
 const MF_GRAYED: UINT = 0x0001;
+const MF_CHECKED: UINT = 0x0008;
+const MF_POPUP: UINT = 0x0010;
 const WM_NULL: UINT = 0x0000;
 const WM_COMMAND: UINT = 0x0111;
 const WM_USER: UINT = 0x0400;
@@ -230,7 +318,9 @@ const WS_EX_TOOLWINDOW: DWORD = 0x00000080;
 const NIF_MESSAGE: UINT = 0x00000001;
 const NIF_ICON: UINT = 0x00000002;
 const NIF_TIP: UINT = 0x00000004;
+const NIF_SHOWTIP: UINT = 0x00000080;
 const NIM_ADD: DWORD = 0x00000000;
+const NIM_MODIFY: DWORD = 0x00000001;
 const NIM_DELETE: DWORD = 0x00000002;
 const NIM_SETVERSION: DWORD = 0x00000004;
 const NOTIFYICON_VERSION_4: UINT = 4;
@@ -248,6 +338,13 @@ var win_tray_nid: UINT = 1;
 var win_tray_icon_handle: HICON = null;
 var win_tray_icon_destroy: bool = false;
 var win_tray_v4: bool = false;
+/// `win_tray_hwnd` as an integer, readable from any thread by `wake`; 0 without a tray.
+var win_tray_wake_hwnd: std.atomic.Value(usize) = .init(0);
+var win_tray_wake_pending: std.atomic.Value(bool) = .init(false);
+const win_tray_wake_msg: UINT = WM_APP + 81;
+const INFINITE: DWORD = 0xFFFFFFFF;
+const QS_ALLINPUT: DWORD = 0x04FF;
+const MWMO_INPUTAVAILABLE: DWORD = 0x0004;
 
 const IMAGE_ICON: UINT = 1;
 const LR_DEFAULTSIZE: UINT = 0x0040;
@@ -275,6 +372,7 @@ extern "user32" fn PeekMessageW(lpMsg: *WinMSG, hWnd: HWND, min: UINT, max: UINT
 extern "user32" fn TranslateMessage(lpMsg: *const WinMSG) callconv(.winapi) BOOL;
 extern "user32" fn DispatchMessageW(lpMsg: *const WinMSG) callconv(.winapi) LRESULT;
 extern "user32" fn GetCursorPos(lpPoint: *WinPOINT) callconv(.winapi) BOOL;
+extern "user32" fn MsgWaitForMultipleObjectsEx(nCount: DWORD, pHandles: ?*const ?*anyopaque, dwMilliseconds: DWORD, dwWakeMask: DWORD, dwFlags: DWORD) callconv(.winapi) DWORD;
 
 extern "shell32" fn Shell_NotifyIconW(dwMessage: DWORD, lpData: *NOTIFYICONDATAW) callconv(.winapi) BOOL;
 
@@ -412,13 +510,37 @@ fn winInstallTrayIcon(allocator: std.mem.Allocator, host_hwnd: HWND, tooltip: []
     win_tray_icon_destroy = loaded.destroy;
     nid.uVersion = NOTIFYICON_VERSION_4;
     win_tray_v4 = Shell_NotifyIconW(NIM_SETVERSION, &nid) != 0;
+    win_tray_wake_hwnd.store(@intFromPtr(win_tray_hwnd), .release);
 }
 
-fn winSetTrayMenu(allocator: std.mem.Allocator, menu: TrayMenu) SetTrayMenuError!void {
-    if (win_tray_hwnd == null) return error.MenuInstallFailed;
-    const popup = CreatePopupMenu() orelse return error.MenuInstallFailed;
-    errdefer _ = DestroyMenu(popup);
-    for (menu.items) |item| {
+fn winSetTrayIcon(allocator: std.mem.Allocator, icon: TrayIcon) SetTrayIconError!void {
+    if (!win_tray_icon_installed.load(.acquire) or win_tray_hwnd == null) return error.TrayNotInstalled;
+    const loaded = winLoadTrayIcon(allocator, icon.icon_png, icon.icon_file) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidWtf8 => error.InvalidWtf8,
+        else => error.TrayIconFailed,
+    };
+    var nid: NOTIFYICONDATAW = .{ .cbSize = @sizeOf(NOTIFYICONDATAW), .hWnd = win_tray_hwnd, .uID = win_tray_nid, .uFlags = NIF_ICON, .uCallbackMessage = 0, .hIcon = loaded.icon, .szTip = @splat(0) };
+    if (Shell_NotifyIconW(NIM_MODIFY, &nid) == 0) {
+        if (loaded.destroy) _ = DestroyIcon(loaded.icon);
+        return error.TrayIconFailed;
+    }
+    if (win_tray_icon_destroy) {
+        if (win_tray_icon_handle) |old| _ = DestroyIcon(old);
+    }
+    win_tray_icon_handle = loaded.icon;
+    win_tray_icon_destroy = loaded.destroy;
+}
+
+fn winSetTrayTooltip(tooltip: []const u8) SetTrayTooltipError!void {
+    if (!win_tray_icon_installed.load(.acquire) or win_tray_hwnd == null) return error.TrayNotInstalled;
+    var nid: NOTIFYICONDATAW = .{ .cbSize = @sizeOf(NOTIFYICONDATAW), .hWnd = win_tray_hwnd, .uID = win_tray_nid, .uFlags = NIF_TIP | (if (win_tray_v4) NIF_SHOWTIP else 0), .uCallbackMessage = 0, .hIcon = null, .szTip = undefined };
+    winFillTip(&nid.szTip, tooltip);
+    if (Shell_NotifyIconW(NIM_MODIFY, &nid) == 0) return error.TrayNotInstalled;
+}
+
+fn winAppendTrayItems(allocator: std.mem.Allocator, popup: HMENU, items: []const Item) SetTrayMenuError!void {
+    for (items) |item| {
         switch (item) {
             .separator => {
                 if (AppendMenuW(popup, MF_SEPARATOR, 0, null) == 0) return error.MenuInstallFailed;
@@ -428,12 +550,34 @@ fn winSetTrayMenu(allocator: std.mem.Allocator, menu: TrayMenu) SetTrayMenuError
                 if (@as(u32, @intCast(action.action_id)) > 0xFFFF - tray_command_base) return error.ActionIdOutOfRange;
                 const label = try winItemLabel(allocator, action);
                 defer allocator.free(label);
-                const flags: UINT = if (action.enabled) MF_STRING else MF_STRING | MF_GRAYED;
+                var flags: UINT = MF_STRING;
+                if (!action.enabled) flags |= MF_GRAYED;
+                if (action.checked) flags |= MF_CHECKED;
                 const cmd: UINT_PTR = @as(UINT_PTR, tray_command_base) + @as(u16, @intCast(action.action_id));
                 if (AppendMenuW(popup, flags, cmd, label.ptr) == 0) return error.MenuInstallFailed;
             },
+            .submenu => |sub| {
+                const child = CreatePopupMenu() orelse return error.MenuInstallFailed;
+                var appended = false;
+                defer if (!appended) {
+                    _ = DestroyMenu(child);
+                };
+                try winAppendTrayItems(allocator, child, sub.items);
+                const label = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, sub.title);
+                defer allocator.free(label);
+                const flags: UINT = if (sub.enabled) MF_POPUP else MF_POPUP | MF_GRAYED;
+                if (AppendMenuW(popup, flags, @intFromPtr(child), label.ptr) == 0) return error.MenuInstallFailed;
+                appended = true; // the parent menu now owns and destroys `child`
+            },
         }
     }
+}
+
+fn winSetTrayMenu(allocator: std.mem.Allocator, menu: TrayMenu) SetTrayMenuError!void {
+    if (win_tray_hwnd == null) return error.MenuInstallFailed;
+    const popup = CreatePopupMenu() orelse return error.MenuInstallFailed;
+    errdefer _ = DestroyMenu(popup);
+    try winAppendTrayItems(allocator, popup, menu.items);
     const old = win_tray_popup_menu;
     win_tray_popup_menu = popup;
     if (old) |old_popup| _ = DestroyMenu(old_popup);
@@ -454,6 +598,7 @@ fn winItemLabel(allocator: std.mem.Allocator, action: Item.ActionItem) ![:0]u16 
 
 fn winShutdownTray() void {
     if (!win_tray_icon_installed.swap(false, .acq_rel)) return;
+    win_tray_wake_hwnd.store(0, .release);
     if (win_tray_hwnd) |hwnd| {
         var nid: NOTIFYICONDATAW = .{ .cbSize = @sizeOf(NOTIFYICONDATAW), .hWnd = hwnd, .uID = win_tray_nid, .uFlags = 0, .uCallbackMessage = 0, .hIcon = null, .szTip = @splat(0) };
         _ = Shell_NotifyIconW(NIM_DELETE, &nid);
@@ -481,11 +626,28 @@ fn winPollTrayActionId() c_int {
 
 fn winPumpTray() void {
     if (!win_tray_icon_installed.load(.acquire)) return;
+    winDrainMessages();
+}
+
+fn winDrainMessages() void {
     var msg: WinMSG = undefined;
     while (PeekMessageW(&msg, null, 0, 0, PM_REMOVE) != 0) {
         _ = TranslateMessage(&msg);
         _ = DispatchMessageW(&msg);
     }
+}
+
+fn winWaitEvents(timeout_ms: ?u32) void {
+    // MWMO_INPUTAVAILABLE also returns for messages that arrived before the call but were not removed.
+    _ = MsgWaitForMultipleObjectsEx(0, null, if (timeout_ms) |t| @min(t, INFINITE - 1) else INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    winDrainMessages();
+}
+
+fn winWake() void {
+    const hwnd = win_tray_wake_hwnd.load(.acquire);
+    if (hwnd == 0) return;
+    if (win_tray_wake_pending.swap(true, .acq_rel)) return;
+    if (PostMessageW(@ptrFromInt(hwnd), win_tray_wake_msg, 0, 0) == 0) win_tray_wake_pending.store(false, .release);
 }
 
 /// Extracts `LOWORD(lParam)` from a Windows tray callback message.
@@ -508,6 +670,10 @@ fn winTrayShouldShowPopup(lparam: LPARAM, v4: bool) bool {
 fn winTraySubclassProc(hWnd: HWND, uMsg: UINT, wParam: WPARAM, lParam: LPARAM, uIdSubclass: UINT_PTR, dwRefData: DWORD_PTR) callconv(.winapi) LRESULT {
     _ = uIdSubclass;
     _ = dwRefData;
+    if (uMsg == win_tray_wake_msg) {
+        win_tray_wake_pending.store(false, .release);
+        return 0;
+    }
     if (uMsg == win_tray_callback_msg) {
         if (winTrayShouldShowPopup(lParam, win_tray_v4)) {
             if (win_tray_popup_menu) |popup| {
@@ -544,31 +710,17 @@ fn winTraySubclassProc(hWnd: HWND, uMsg: UINT, wParam: WPARAM, lParam: LPARAM, u
 
 // ── Linux tray ────────────────────────────────────────────────────────────────
 
-const LinuxItemC = extern struct {
-    id: i32,
-    parent_id: i32,
-    action_id: i32,
-    flags: u32,
-    shortcut_modifiers: u8,
-    shortcut_key: u8,
-    label: [*:0]const u8,
-};
+const linux_flat = zmenu.internal.dbus_menu_flat;
 
 extern fn ztray_linux_tray_install(tooltip: [*:0]const u8, icon_name_or_null: ?[*:0]const u8, icon_png: ?[*]const u8, icon_png_len: c_int) c_int;
 extern fn ztray_linux_tray_shutdown() void;
-extern fn ztray_linux_tray_set_items(items: [*]const LinuxItemC, n: c_int) c_int;
+extern fn ztray_linux_tray_set_items(items: [*]const linux_flat.Row, n: c_int) c_int;
+extern fn ztray_linux_tray_set_icon(icon_name_or_null: ?[*:0]const u8, icon_png: ?[*]const u8, icon_png_len: c_int) c_int;
+extern fn ztray_linux_tray_set_tooltip(tooltip: [*:0]const u8) c_int;
 extern fn ztray_linux_tray_take_pending() c_int;
 extern fn ztray_linux_dbus_dispatch() void;
+extern fn ztray_linux_dbus_fd() c_int;
 extern fn ztray_linux_tray_host_state() c_int;
-
-const FLAG_SEPARATOR: u32 = 1;
-const FLAG_SUBMENU: u32 = 2;
-const FLAG_DISABLED: u32 = 4;
-const linux_max_menu_items = 512;
-
-fn linuxShortcutModifiers(shortcut: Shortcut) u8 {
-    return @intCast(zmenu.modifierMask(shortcut));
-}
 
 var linux_tray_active: std.atomic.Value(bool) = .init(false);
 
@@ -592,42 +744,35 @@ fn linuxInstallTrayIcon(allocator: std.mem.Allocator, tooltip: []const u8, icon_
     }
 }
 
+fn linuxSetTrayIcon(allocator: std.mem.Allocator, icon: TrayIcon) SetTrayIconError!void {
+    if (!linux_tray_active.load(.acquire)) return error.TrayNotInstalled;
+    const png = icon.icon_png orelse "";
+    if (png.len > @as(usize, @intCast(std.math.maxInt(c_int)))) return error.TrayIconFailed;
+    const icon_z: ?[:0]u8 = if (icon.linux_icon_name) |n| try allocator.dupeSentinel(u8, n, 0) else null;
+    defer if (icon_z) |z| allocator.free(z);
+    if (ztray_linux_tray_set_icon(if (icon_z) |z| z.ptr else null, if (png.len > 0) png.ptr else null, @intCast(png.len)) == 0)
+        return error.TrayIconFailed;
+}
+
+fn linuxSetTrayTooltip(allocator: std.mem.Allocator, tooltip: []const u8) SetTrayTooltipError!void {
+    if (!linux_tray_active.load(.acquire)) return error.TrayNotInstalled;
+    const tip_z = try allocator.dupeSentinel(u8, tooltip, 0);
+    defer allocator.free(tip_z);
+    if (ztray_linux_tray_set_tooltip(tip_z.ptr) == 0) return error.OutOfMemory;
+}
+
 fn linuxSetTrayMenu(allocator: std.mem.Allocator, menu: TrayMenu) SetTrayMenuError!void {
     if (!linux_tray_active.load(.acquire)) return error.MenuInstallFailed;
-    var flat: std.ArrayList(LinuxItemC) = .empty;
-    defer {
-        for (flat.items) |it| allocator.free(std.mem.span(it.label));
-        flat.deinit(allocator);
-    }
-
-    var next_id: i32 = 1;
-    if (flat.items.len >= linux_max_menu_items) return error.MenuTooLarge;
-    try flat.append(allocator, .{ .id = 0, .parent_id = -1, .action_id = -1, .flags = FLAG_SUBMENU, .shortcut_modifiers = 0, .shortcut_key = 0, .label = (try allocator.dupeSentinel(u8, "", 0)).ptr });
+    var rows: linux_flat.Rows = .empty;
+    defer linux_flat.deinit(allocator, &rows);
 
     // A tray menu opens directly with its items, as on macOS and Windows;
     // a submenu named after menu.title would add a level hosts show as one
     // lone entry.
-    const menu_id = 0;
-    for (menu.items) |item| {
-        switch (item) {
-            .separator => {
-                if (flat.items.len >= linux_max_menu_items) return error.MenuTooLarge;
-                const sid = next_id;
-                next_id += 1;
-                try flat.append(allocator, .{ .id = sid, .parent_id = menu_id, .action_id = -1, .flags = FLAG_SEPARATOR, .shortcut_modifiers = 0, .shortcut_key = 0, .label = (try allocator.dupeSentinel(u8, "", 0)).ptr });
-            },
-            .action => |a| {
-                if (a.action_id < 0) return error.ActionIdOutOfRange;
-                if (flat.items.len >= linux_max_menu_items) return error.MenuTooLarge;
-                const aid = next_id;
-                next_id += 1;
-                var fl: u32 = 0;
-                if (!a.enabled) fl |= FLAG_DISABLED;
-                try flat.append(allocator, .{ .id = aid, .parent_id = menu_id, .action_id = a.action_id, .flags = fl, .shortcut_modifiers = if (a.shortcut) |shortcut| linuxShortcutModifiers(shortcut) else 0, .shortcut_key = if (a.shortcut) |shortcut| shortcut.key.keyEquivalentByte() else 0, .label = (try allocator.dupeSentinel(u8, a.title, 0)).ptr });
-            },
-        }
-    }
-    if (ztray_linux_tray_set_items(flat.items.ptr, @intCast(flat.items.len)) == 0) return error.DBusUnavailable;
+    var next_id: i32 = undefined;
+    try linux_flat.appendRoot(allocator, &rows, &next_id);
+    try linux_flat.appendItems(allocator, &rows, 0, menu.items, &next_id);
+    if (ztray_linux_tray_set_items(rows.items.ptr, @intCast(rows.items.len)) == 0) return error.DBusUnavailable;
 }
 
 fn linuxShutdownTray() void {
@@ -641,6 +786,58 @@ fn linuxPollTrayActionId() c_int {
 }
 
 fn linuxPumpDBus() void {
+    ztray_linux_dbus_dispatch();
+}
+
+/// eventfd written by `wake`, created on first use by whichever thread gets there first.
+var linux_wake_fd: std.atomic.Value(i32) = .init(-1);
+
+fn linuxWakeFd() i32 {
+    const current = linux_wake_fd.load(.acquire);
+    if (current >= 0) return current;
+    const linux = std.os.linux;
+    const rc = linux.eventfd(0, linux.EFD.CLOEXEC | linux.EFD.NONBLOCK);
+    if (linux.errno(rc) != .SUCCESS) return -1;
+    const fd: i32 = @intCast(rc);
+    if (linux_wake_fd.cmpxchgStrong(-1, fd, .acq_rel, .acquire)) |winner| {
+        _ = linux.close(fd);
+        return winner;
+    }
+    return fd;
+}
+
+fn linuxWake() void {
+    const fd = linuxWakeFd();
+    if (fd < 0) return;
+    const one: u64 = 1;
+    // A full counter (EAGAIN) already guarantees a pending wakeup.
+    _ = std.os.linux.write(fd, std.mem.asBytes(&one), @sizeOf(u64));
+}
+
+fn linuxWaitEvents(timeout_ms: ?u32) void {
+    const linux = std.os.linux;
+    // Write replies and signals queued since the last call before sleeping.
+    ztray_linux_dbus_dispatch();
+
+    var fds: [2]linux.pollfd = undefined;
+    var n: usize = 0;
+    const wake_fd = linuxWakeFd();
+    if (wake_fd >= 0) {
+        fds[n] = .{ .fd = wake_fd, .events = linux.POLL.IN };
+        n += 1;
+    }
+    const bus_fd = ztray_linux_dbus_fd();
+    if (bus_fd >= 0) {
+        fds[n] = .{ .fd = bus_fd, .events = linux.POLL.IN };
+        n += 1;
+    }
+    const timeout: i32 = if (timeout_ms) |t| @intCast(@min(t, std.math.maxInt(i32))) else -1;
+    _ = linux.poll(&fds, @intCast(n), timeout);
+
+    if (wake_fd >= 0) {
+        var counter: u64 = 0;
+        _ = linux.read(wake_fd, std.mem.asBytes(&counter), @sizeOf(u64));
+    }
     ztray_linux_dbus_dispatch();
 }
 

@@ -21,6 +21,7 @@ const MF_STRING: UINT = 0x0000;
 const MF_POPUP: UINT = 0x0010;
 const MF_SEPARATOR: UINT = 0x0800;
 const MF_GRAYED: UINT = 0x0001;
+const MF_CHECKED: UINT = 0x0008;
 const WM_COMMAND: UINT = 0x0111;
 const WM_DESTROY: UINT = 0x0002;
 const WM_NCDESTROY: UINT = 0x0082;
@@ -156,7 +157,11 @@ fn trayActionFromCommand(command: u16) ?types.ActionId {
 }
 
 fn appendItemsToPopupMenu(allocator: std.mem.Allocator, popup: HMENU, menu: types.Menu, cmd_base: u16) !void {
-    for (menu.items) |item| {
+    try appendItemsToPopup(allocator, popup, menu.items, cmd_base);
+}
+
+fn appendItemsToPopup(allocator: std.mem.Allocator, popup: HMENU, items: []const types.Item, cmd_base: u16) error{ OutOfMemory, MenuInstallFailed, ActionIdOutOfRange, InvalidWtf8 }!void {
+    for (items) |item| {
         switch (item) {
             .separator => {
                 if (AppendMenuW(popup, MF_SEPARATOR, 0, null) == 0) return error.MenuInstallFailed;
@@ -169,9 +174,24 @@ fn appendItemsToPopupMenu(allocator: std.mem.Allocator, popup: HMENU, menu: type
                 const title = try windowsItemTitle(allocator, action);
                 defer allocator.free(title);
 
-                const flags: UINT = if (action.enabled) MF_STRING else MF_STRING | MF_GRAYED;
+                var flags: UINT = MF_STRING;
+                if (!action.enabled) flags |= MF_GRAYED;
+                if (action.checked) flags |= MF_CHECKED;
                 const cmd: UINT_PTR = @as(UINT_PTR, cmd_base) + @as(u16, @intCast(action.action_id));
                 if (AppendMenuW(popup, flags, cmd, title.ptr) == 0) return error.MenuInstallFailed;
+            },
+            .submenu => |sub| {
+                const child = CreatePopupMenu() orelse return error.MenuInstallFailed;
+                var appended = false;
+                defer if (!appended) {
+                    _ = DestroyMenu(child);
+                };
+                try appendItemsToPopup(allocator, child, sub.items, cmd_base);
+                const title = try std.unicode.wtf8ToWtf16LeAllocZ(allocator, sub.title);
+                defer allocator.free(title);
+                const flags: UINT = if (sub.enabled) MF_POPUP else MF_POPUP | MF_GRAYED;
+                if (AppendMenuW(popup, flags, @intFromPtr(child), title.ptr) == 0) return error.MenuInstallFailed;
+                appended = true; // the parent menu now owns and destroys `child`
             },
         }
     }

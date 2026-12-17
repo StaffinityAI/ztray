@@ -61,6 +61,12 @@ typedef struct DBusMessageIter {
 typedef enum { DBUS_BUS_SESSION, DBUS_BUS_SYSTEM, DBUS_BUS_STARTER } DBusBusType;
 
 typedef enum {
+    DBUS_DISPATCH_DATA_REMAINS,
+    DBUS_DISPATCH_COMPLETE,
+    DBUS_DISPATCH_NEED_MEMORY
+} DBusDispatchStatus;
+
+typedef enum {
     DBUS_HANDLER_RESULT_HANDLED,
     DBUS_HANDLER_RESULT_NOT_YET_HANDLED,
     DBUS_HANDLER_RESULT_NEED_MEMORY
@@ -93,7 +99,11 @@ typedef void (*DBusPendingCallNotifyFunction)(DBusPendingCall *pending, void *us
     X(DBusConnection *, bus_get, (DBusBusType type, DBusError *error)) \
     X(int, bus_request_name, (DBusConnection *connection, const char *name, unsigned int flags, DBusError *error)) \
     X(dbus_bool_t, connection_add_filter, (DBusConnection *connection, DBusHandleMessageFunction function, void *user_data, DBusFreeFunction free_data_function)) \
+    X(DBusDispatchStatus, connection_dispatch, (DBusConnection *connection)) \
     X(void, connection_flush, (DBusConnection *connection)) \
+    X(DBusDispatchStatus, connection_get_dispatch_status, (DBusConnection *connection)) \
+    X(dbus_bool_t, connection_get_unix_fd, (DBusConnection *connection, int *fd)) \
+    X(dbus_bool_t, connection_read_write, (DBusConnection *connection, int timeout_milliseconds)) \
     X(dbus_bool_t, connection_read_write_dispatch, (DBusConnection *connection, int timeout_milliseconds)) \
     X(void, connection_remove_filter, (DBusConnection *connection, DBusHandleMessageFunction function, void *user_data)) \
     X(dbus_bool_t, connection_send, (DBusConnection *connection, DBusMessage *message, dbus_uint32_t *client_serial)) \
@@ -141,7 +151,11 @@ int ztray_dbus_load(void);
 #define dbus_bus_get (ztray_dbus.bus_get)
 #define dbus_bus_request_name (ztray_dbus.bus_request_name)
 #define dbus_connection_add_filter (ztray_dbus.connection_add_filter)
+#define dbus_connection_dispatch (ztray_dbus.connection_dispatch)
 #define dbus_connection_flush (ztray_dbus.connection_flush)
+#define dbus_connection_get_dispatch_status (ztray_dbus.connection_get_dispatch_status)
+#define dbus_connection_get_unix_fd (ztray_dbus.connection_get_unix_fd)
+#define dbus_connection_read_write (ztray_dbus.connection_read_write)
 #define dbus_connection_read_write_dispatch (ztray_dbus.connection_read_write_dispatch)
 #define dbus_connection_remove_filter (ztray_dbus.connection_remove_filter)
 #define dbus_connection_send (ztray_dbus.connection_send)

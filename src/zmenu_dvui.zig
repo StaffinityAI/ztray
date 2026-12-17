@@ -17,24 +17,33 @@ var shortcut_ids: []zmenu.ActionId = &.{};
 
 var last_win: ?*dvui.Window = null;
 
+fn dupItems(a: std.mem.Allocator, src_items: []const zmenu.Item) error{OutOfMemory}![]const zmenu.Item {
+    var items = try a.alloc(zmenu.Item, src_items.len);
+    for (src_items, 0..) |src_item, ii| {
+        items[ii] = switch (src_item) {
+            .separator => .separator,
+            .action => |act| .{ .action = .{
+                .title = try a.dupe(u8, act.title),
+                .action_id = act.action_id,
+                .shortcut = act.shortcut,
+                .shortcut_display = if (act.shortcut_display) |sd| try a.dupe(u8, sd) else null,
+                .enabled = act.enabled,
+                .checked = act.checked,
+            } },
+            .submenu => |sub| .{ .submenu = .{
+                .title = try a.dupe(u8, sub.title),
+                .items = try dupItems(a, sub.items),
+                .enabled = sub.enabled,
+            } },
+        };
+    }
+    return items;
+}
+
 fn dupMenuBar(a: std.mem.Allocator, menu_bar: zmenu.MenuBar) !zmenu.MenuBar {
     var menus = try a.alloc(zmenu.Menu, menu_bar.menus.len);
     for (menu_bar.menus, 0..) |src_menu, mi| {
-        const title = try a.dupe(u8, src_menu.title);
-        var items = try a.alloc(zmenu.Item, src_menu.items.len);
-        for (src_menu.items, 0..) |src_item, ii| {
-            items[ii] = switch (src_item) {
-                .separator => .separator,
-                .action => |act| .{ .action = .{
-                    .title = try a.dupe(u8, act.title),
-                    .action_id = act.action_id,
-                    .shortcut = act.shortcut,
-                    .shortcut_display = if (act.shortcut_display) |sd| try a.dupe(u8, sd) else null,
-                    .enabled = act.enabled,
-                } },
-            };
-        }
-        menus[mi] = .{ .title = title, .items = items };
+        menus[mi] = .{ .title = try a.dupe(u8, src_menu.title), .items = try dupItems(a, src_menu.items) };
     }
     return .{ .menus = menus };
 }
@@ -128,24 +137,30 @@ fn syncMenuKeybinds(win: *dvui.Window) !void {
             _ = win.keybinds.remove(name);
         }
     }
-    for (mb.menus) |menu| {
-        for (menu.items) |item| {
-            switch (item) {
-                .separator => {},
-                .action => |act| {
-                    if (!act.enabled) continue;
-                    const sc = act.shortcut orelse continue;
-                    const kb = shortcutToKeybind(sc);
-                    const name = try std.fmt.bufPrint(buf[0..], "zmenu_action_{d}", .{act.action_id});
-                    try win.keybinds.put(win.gpa, name, kb);
-                    try new_shortcut_ids.append(arena, act.action_id);
-                },
-            }
-        }
-    }
+    for (mb.menus) |menu| try registerItemKeybinds(win, arena, menu.items, &new_shortcut_ids);
     shortcut_ids = try new_shortcut_ids.toOwnedSlice(arena);
     synced_serial = menu_serial;
     last_win = win;
+}
+
+fn registerItemKeybinds(win: *dvui.Window, arena: std.mem.Allocator, items: []const zmenu.Item, ids: *std.ArrayList(zmenu.ActionId)) error{ OutOfMemory, NoSpaceLeft }!void {
+    var buf: [64]u8 = undefined;
+    for (items) |item| {
+        switch (item) {
+            .separator => {},
+            .action => |act| {
+                if (!act.enabled) continue;
+                const sc = act.shortcut orelse continue;
+                const kb = shortcutToKeybind(sc);
+                const name = try std.fmt.bufPrint(buf[0..], "zmenu_action_{d}", .{act.action_id});
+                try win.keybinds.put(win.gpa, name, kb);
+                try ids.append(arena, act.action_id);
+            },
+            .submenu => |sub| {
+                if (sub.enabled) try registerItemKeybinds(win, arena, sub.items, ids);
+            },
+        }
+    }
 }
 
 fn dispatchMenuShortcuts() void {
@@ -244,28 +259,47 @@ pub fn drawMenuBar() !void {
             var fw = dvui.floatingMenu(@src(), .{ .from = r }, .{ .id_extra = submenuPopupId(mi, 1) });
             defer fw.deinit();
 
-            for (menu.items, 0..) |item, ii| {
-                const row_id = submenuRowId(mi, ii);
-                switch (item) {
-                    .separator => {
-                        _ = dvui.separator(@src(), .{ .expand = .horizontal, .id_extra = row_id });
-                    },
-                    .action => |act| {
-                        const shortcut_bracketed = try bracketedShortcutText(alloc, act);
-                        defer if (shortcut_bracketed) |s| alloc.free(s);
+            try drawItems(alloc, menu.items, submenuRowId(mi, 0), fw);
+        }
+    }
+}
 
-                        if (menuLeafAction(@src(), act.title, shortcut_bracketed, act.enabled, .{
-                            .expand = .horizontal,
-                            .id_extra = row_id,
-                        }) != null) {
-                            if (act.enabled) {
-                                queueAction(act.action_id);
-                                fw.close();
-                            }
-                        }
-                    },
+/// Draws `items` into the open floating menu `fw`; each submenu opens its own floating menu.
+/// `id_base` keeps row ids unique among siblings in `fw`.
+fn drawItems(alloc: std.mem.Allocator, items: []const zmenu.Item, id_base: usize, fw: *dvui.FloatingMenuWidget) error{OutOfMemory}!void {
+    for (items, 0..) |item, ii| {
+        const row_id = id_base + ii;
+        switch (item) {
+            .separator => {
+                _ = dvui.separator(@src(), .{ .expand = .horizontal, .id_extra = row_id });
+            },
+            .action => |act| {
+                const shortcut_bracketed = try bracketedShortcutText(alloc, act);
+                defer if (shortcut_bracketed) |s| alloc.free(s);
+                const title = if (act.checked) try std.fmt.allocPrint(alloc, "\u{2713} {s}", .{act.title}) else act.title;
+                defer if (act.checked) alloc.free(title);
+
+                if (menuLeafAction(@src(), title, shortcut_bracketed, act.enabled, .{
+                    .expand = .horizontal,
+                    .id_extra = row_id,
+                }) != null) {
+                    if (act.enabled) {
+                        queueAction(act.action_id);
+                        fw.close();
+                    }
                 }
-            }
+            },
+            .submenu => |sub| {
+                var opts: dvui.Options = .{ .expand = .horizontal, .id_extra = row_id };
+                if (!sub.enabled) opts.color_text = .{ .color = dvui.themeGet().color(.control, .text).opacity(0.35) };
+                if (menuItemTop(@src(), sub.title, .{ .submenu = true }, opts)) |r| {
+                    if (sub.enabled) {
+                        var child = dvui.floatingMenu(@src(), .{ .from = r }, .{ .id_extra = row_id });
+                        defer child.deinit();
+                        try drawItems(alloc, sub.items, 0, child);
+                    }
+                }
+            },
         }
     }
 }

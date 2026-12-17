@@ -22,6 +22,7 @@ pub const ActionId = types.ActionId;
 pub const ShortcutKey = types.ShortcutKey;
 pub const Shortcut = types.Shortcut;
 pub const Item = types.Item;
+pub const Submenu = types.Submenu;
 pub const Menu = types.Menu;
 pub const MenuBar = types.MenuBar;
 
@@ -30,6 +31,15 @@ pub const formatWindowsShortcut = types.formatWindowsShortcut;
 pub const formatShortcutMenuLabel = types.formatShortcutMenuLabel;
 pub const validateMenu = types.validateMenu;
 pub const validateMenuBar = types.validateMenuBar;
+pub const validateItems = types.validateItems;
+pub const countItems = types.countItems;
+
+/// Implementation detail shared with ztray's Linux tray backend; not a stable API.
+pub const internal = struct {
+    pub const dbus_menu_flat = @import("dbus_menu_flat.zig");
+    /// macOS only: the AppKit item walk (`addItems`, `MenuBuilder`).
+    pub const macos_menu = macos;
+};
 
 pub const MenuBarOptions = struct {
     /// Windows only: top-level HWND for the menu bar. Required on Windows; ignored elsewhere.

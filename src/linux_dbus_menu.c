@@ -51,7 +51,8 @@ static int g_appmenu_registrar_query_in_flight;
 static atomic_int g_tray_host_has_owner = -1;
 static int g_tray_host_query_in_flight;
 
-enum { FLAG_SEPARATOR = 1u, FLAG_SUBMENU = 2u, FLAG_DISABLED = 4u };
+/* Keep in sync with dbus_menu_flat.zig. */
+enum { FLAG_SEPARATOR = 1u, FLAG_SUBMENU = 2u, FLAG_DISABLED = 4u, FLAG_CHECKED = 8u };
 
 static void free_menubar_items(void) {
     for (int i = 0; i < g_n_menubar; i++) {
@@ -101,6 +102,18 @@ static int append_dict_bool(DBusMessageIter *dict, const char *key, dbus_bool_t 
     return 1;
 }
 
+static int append_dict_int32(DBusMessageIter *dict, const char *key, dbus_int32_t val) {
+    DBusMessageIter entry, variant;
+    if (!dbus_message_iter_open_container(dict, DBUS_TYPE_DICT_ENTRY, NULL, &entry)) return 0;
+    char *k = (char *)key;
+    if (!dbus_message_iter_append_basic(&entry, DBUS_TYPE_STRING, &k)) return 0;
+    if (!dbus_message_iter_open_container(&entry, DBUS_TYPE_VARIANT, "i", &variant)) return 0;
+    if (!dbus_message_iter_append_basic(&variant, DBUS_TYPE_INT32, &val)) return 0;
+    if (!dbus_message_iter_close_container(&entry, &variant)) return 0;
+    if (!dbus_message_iter_close_container(dict, &entry)) return 0;
+    return 1;
+}
+
 static int append_dict_shortcut(DBusMessageIter *dict, uint8_t modifiers, uint8_t key) {
     static const char *const modifier_names[] = { "Control", "Shift", "Alt", "Super" };
     const uint8_t modifier_masks[] = { (1u << 0) | (1u << 3), 1u << 1, 1u << 2, 1u << 4 };
@@ -139,6 +152,10 @@ static int append_properties(DBusMessageIter *dict, ZTrayItem *node) {
     dbus_bool_t en = (node->flags & FLAG_DISABLED) ? FALSE : TRUE;
     if (!append_dict_bool(dict, "enabled", en)) return 0;
     if (node->shortcut_key != 0 && !append_dict_shortcut(dict, node->shortcut_modifiers, node->shortcut_key)) return 0;
+    if (node->flags & FLAG_CHECKED) {
+        if (!append_dict_string(dict, "toggle-type", "checkmark")) return 0;
+        if (!append_dict_int32(dict, "toggle-state", 1)) return 0;
+    }
     if (node->flags & FLAG_SUBMENU) {
         if (!append_dict_string(dict, "children-display", "submenu")) return 0;
     }
@@ -261,7 +278,10 @@ static DBusHandlerResult reply_introspect_sni(DBusMessage *msg) {
         "  <property name=\"IconName\" type=\"s\" access=\"read\"/>\n"
         "  <property name=\"IconPixmap\" type=\"a(iiay)\" access=\"read\"/>\n"
         "  <property name=\"ItemIsMenu\" type=\"b\" access=\"read\"/>\n"
+        "  <property name=\"ToolTip\" type=\"(sa(iiay)ss)\" access=\"read\"/>\n"
         "  <signal name=\"NewIcon\"/>\n"
+        "  <signal name=\"NewTitle\"/>\n"
+        "  <signal name=\"NewToolTip\"/>\n"
         "  <property name=\"Menu\" type=\"o\" access=\"read\"/>\n"
         " </interface>\n"
         "</node>\n";
@@ -312,7 +332,7 @@ static int append_tray_icon_pixmap(DBusMessageIter *iter) {
 }
 
 /* StatusNotifierItem properties, as answered by Get and GetAll. */
-static const char *const g_sni_properties[] = {"Category", "Id", "Title", "Status", "IconName", "IconPixmap", "ItemIsMenu", "Menu"};
+static const char *const g_sni_properties[] = {"Category", "Id", "Title", "Status", "IconName", "IconPixmap", "ItemIsMenu", "ToolTip", "Menu"};
 
 static int append_variant_string(DBusMessageIter *iter, const char *value) {
     DBusMessageIter variant;
@@ -342,6 +362,21 @@ static int append_sni_property(DBusMessageIter *iter, const char *prop) {
         dbus_bool_t value = FALSE;
         if (!dbus_message_iter_open_container(iter, DBUS_TYPE_VARIANT, "b", &variant)) return -1;
         if (!dbus_message_iter_append_basic(&variant, DBUS_TYPE_BOOLEAN, &value)) return -1;
+        return dbus_message_iter_close_container(iter, &variant) ? 1 : -1;
+    }
+    if (strcmp(prop, "ToolTip") == 0) {
+        /* (icon name, icon pixmaps, title, description) */
+        DBusMessageIter st, pixmaps;
+        const char *empty = "";
+        const char *title = g_tray_tooltip ? g_tray_tooltip : "";
+        if (!dbus_message_iter_open_container(iter, DBUS_TYPE_VARIANT, "(sa(iiay)ss)", &variant)) return -1;
+        if (!dbus_message_iter_open_container(&variant, DBUS_TYPE_STRUCT, NULL, &st)) return -1;
+        if (!dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &empty)) return -1;
+        if (!dbus_message_iter_open_container(&st, DBUS_TYPE_ARRAY, "(iiay)", &pixmaps)) return -1;
+        if (!dbus_message_iter_close_container(&st, &pixmaps)) return -1;
+        if (!dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &title)) return -1;
+        if (!dbus_message_iter_append_basic(&st, DBUS_TYPE_STRING, &empty)) return -1;
+        if (!dbus_message_iter_close_container(&variant, &st)) return -1;
         return dbus_message_iter_close_container(iter, &variant) ? 1 : -1;
     }
     if (strcmp(prop, "Menu") == 0) {
@@ -632,13 +667,15 @@ static DBusHandlerResult handle_event_group(DBusMessage *msg) {
     return reply_empty(msg);
 }
 
-static void emit_new_icon(void) {
+static void emit_sni_signal(const char *name) {
     if (!g_conn) return;
-    DBusMessage *sig = dbus_message_new_signal(ZTRAY_SNI_PATH, "org.kde.StatusNotifierItem", "NewIcon");
+    DBusMessage *sig = dbus_message_new_signal(ZTRAY_SNI_PATH, "org.kde.StatusNotifierItem", name);
     if (!sig) return;
     dbus_connection_send(g_conn, sig, NULL);
     dbus_message_unref(sig);
 }
+
+static void emit_new_icon(void) { emit_sni_signal("NewIcon"); }
 
 static void emit_layout_updated(const char *path, dbus_uint32_t rev) {
     if (!g_conn) return;
@@ -964,6 +1001,46 @@ int ztray_linux_tray_install(const char *tooltip_utf8, const char *icon_name_or_
     return 1;
 }
 
+/* Replaces the icon of the installed tray: 1 on success, 0 when no tray is
+ * installed or the PNG cannot be decoded (the previous icon stays). */
+int ztray_linux_tray_set_icon(const char *icon_name_or_null, const unsigned char *icon_png, int icon_png_len) {
+    if (!g_tray_sni_active) return 0;
+    unsigned char *icon_argb = NULL;
+    int icon_width = 0;
+    int icon_height = 0;
+    if (icon_png != NULL && icon_png_len > 0 &&
+        !ztray_linux_icon_pixmap_from_png(icon_png, icon_png_len, &icon_width, &icon_height, &icon_argb))
+        return 0;
+    char *icon_name = NULL;
+    if (icon_name_or_null && icon_name_or_null[0]) {
+        icon_name = strdup(icon_name_or_null);
+        if (!icon_name) {
+            free(icon_argb);
+            return 0;
+        }
+    }
+    free(g_tray_icon_name);
+    g_tray_icon_name = icon_name;
+    free(g_tray_icon_argb);
+    g_tray_icon_argb = icon_argb;
+    g_tray_icon_width = icon_width;
+    g_tray_icon_height = icon_height;
+    emit_new_icon();
+    return 1;
+}
+
+/* Replaces the Title and ToolTip text: 1 on success, 0 without a tray. */
+int ztray_linux_tray_set_tooltip(const char *tooltip_utf8) {
+    if (!g_tray_sni_active) return 0;
+    char *tooltip = strdup(tooltip_utf8 ? tooltip_utf8 : "");
+    if (!tooltip) return 0;
+    free(g_tray_tooltip);
+    g_tray_tooltip = tooltip;
+    emit_sni_signal("NewTitle");
+    emit_sni_signal("NewToolTip");
+    return 1;
+}
+
 void ztray_linux_tray_shutdown(void) {
     g_tray_sni_active = 0;
     free(g_tray_tooltip);
@@ -979,8 +1056,21 @@ void ztray_linux_tray_shutdown(void) {
     atomic_store(&g_pending_tray_action, -1);
 }
 
+/* Reads what the socket holds without blocking, dispatches every queued
+ * message, and writes queued replies and signals. */
 void ztray_linux_dbus_dispatch(void) {
-    if (g_conn) dbus_connection_read_write_dispatch(g_conn, 0);
+    if (!g_conn) return;
+    dbus_connection_read_write(g_conn, 0);
+    while (dbus_connection_dispatch(g_conn) == DBUS_DISPATCH_DATA_REMAINS) {
+    }
+    dbus_connection_flush(g_conn);
+}
+
+/* The session-bus socket for poll(), or -1 without a connection. */
+int ztray_linux_dbus_fd(void) {
+    int fd = -1;
+    if (!g_conn || !dbus_connection_get_unix_fd(g_conn, &fd)) return -1;
+    return fd;
 }
 
 int ztray_linux_dbus_take_pending(void) {

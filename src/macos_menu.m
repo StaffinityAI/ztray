@@ -6,6 +6,8 @@ static bool ztray_menu_bar_set_up = false;
 static atomic_int ztray_pending_action_id = -1;
 static NSMenu *ztray_pending_main_menu = nil;
 static NSMenu *ztray_pending_menu = nil;
+/* Open submenus of ztray_pending_menu; the innermost is last. */
+static NSMutableArray<NSMenu *> *ztray_submenu_stack = nil;
 static id ztray_menu_target = nil;
 
 enum {
@@ -108,33 +110,70 @@ bool ZTrayMacOSBeginMainMenu(void) {
     return true;
 }
 
-bool ZTrayMacOSBeginMenu(const char *title) {
-    if (ztray_pending_main_menu == nil || ztray_pending_menu != nil) return false;
-    ztray_pending_menu = [[NSMenu alloc] initWithTitle:ztrayString(title)];
-    return ztray_pending_menu != nil;
+/* Menus built by zmenu carry explicit enabled states, so AppKit must not recompute them. */
+static NSMenu *ztrayNewMenu(NSString *title) {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:title];
+    menu.autoenablesItems = NO;
+    return menu;
 }
 
-bool ZTrayMacOSAddItem(const char *title, int action_id, const char *key, unsigned int modifiers, bool enabled) {
-    if (ztray_pending_menu == nil) return false;
+static NSMenu *ztrayCurrentMenu(void) {
+    if (ztray_submenu_stack.count > 0) return ztray_submenu_stack.lastObject;
+    return ztray_pending_menu;
+}
 
-    NSMenuItem *item = [ztray_pending_menu addItemWithTitle:ztrayString(title) action:@selector(performZTrayAction:) keyEquivalent:ztrayString(key)];
+bool ZTrayMacOSBeginMenu(const char *title) {
+    if (ztray_pending_main_menu == nil || ztray_pending_menu != nil) return false;
+    ztray_pending_menu = ztrayNewMenu(ztrayString(title));
+    ztray_submenu_stack = [NSMutableArray array];
+    return ztray_pending_menu != nil && ztray_submenu_stack != nil;
+}
+
+bool ZTrayMacOSBeginSubmenu(const char *title, bool enabled) {
+    NSMenu *parent = ztrayCurrentMenu();
+    if (parent == nil) return false;
+    NSString *t = ztrayString(title);
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:t action:nil keyEquivalent:@""];
+    NSMenu *submenu = ztrayNewMenu(t);
+    if (item == nil || submenu == nil) return false;
+    item.enabled = enabled ? YES : NO;
+    item.submenu = submenu;
+    [parent addItem:item];
+    [ztray_submenu_stack addObject:submenu];
+    return true;
+}
+
+bool ZTrayMacOSEndSubmenu(void) {
+    if (ztray_submenu_stack.count == 0) return false;
+    [ztray_submenu_stack removeLastObject];
+    return true;
+}
+
+bool ZTrayMacOSAddItem(const char *title, int action_id, const char *key, unsigned int modifiers, bool enabled, bool checked) {
+    NSMenu *menu = ztrayCurrentMenu();
+    if (menu == nil) return false;
+
+    NSMenuItem *item = [menu addItemWithTitle:ztrayString(title) action:@selector(performZTrayAction:) keyEquivalent:ztrayString(key)];
     if (item == nil) return false;
 
     item.target = ztray_menu_target;
     item.tag = action_id;
     item.enabled = enabled ? YES : NO;
     item.keyEquivalentModifierMask = ztrayModifierFlags(modifiers);
+    item.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
     return true;
 }
 
 bool ZTrayMacOSAddSeparator(void) {
-    if (ztray_pending_menu == nil) return false;
-    [ztray_pending_menu addItem:NSMenuItem.separatorItem];
+    NSMenu *menu = ztrayCurrentMenu();
+    if (menu == nil) return false;
+    [menu addItem:NSMenuItem.separatorItem];
     return true;
 }
 
 bool ZTrayMacOSEndMenu(void) {
-    if (ztray_pending_main_menu == nil || ztray_pending_menu == nil) return false;
+    if (ztray_pending_main_menu == nil || ztray_pending_menu == nil || ztray_submenu_stack.count != 0) return false;
+    ztray_submenu_stack = nil;
 
     NSMenuItem *menuItem = [[NSMenuItem alloc] initWithTitle:ztray_pending_menu.title action:nil keyEquivalent:@""];
     if (menuItem == nil) return false;

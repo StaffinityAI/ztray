@@ -43,10 +43,13 @@ fn hasDynamicDBus(target: std.Build.ResolvedTarget) bool {
     return target.result.os.tag == .linux and target.result.isGnuLibC();
 }
 
+/// The Objective-C sources rely on ARC to retain the AppKit objects they store in globals.
+const objc_flags: []const []const u8 = &.{"-fobjc-arc"};
+
 fn linkNativeMenuBar(mod: *std.Build.Module, b: *std.Build, target: std.Build.ResolvedTarget) void {
     switch (target.result.os.tag) {
         .macos => {
-            mod.addCSourceFile(.{ .file = b.path("src/macos_menu.m") });
+            mod.addCSourceFile(.{ .file = b.path("src/macos_menu.m"), .flags = objc_flags });
             mod.linkFramework("AppKit", .{});
         },
         .windows => {
@@ -72,7 +75,7 @@ fn linkNativeMenuBar(mod: *std.Build.Module, b: *std.Build, target: std.Build.Re
 fn linkNativeTray(mod: *std.Build.Module, b: *std.Build, target: std.Build.ResolvedTarget) void {
     switch (target.result.os.tag) {
         .macos => {
-            mod.addCSourceFile(.{ .file = b.path("src/macos_tray.m") });
+            mod.addCSourceFile(.{ .file = b.path("src/macos_tray.m"), .flags = objc_flags });
             mod.linkFramework("AppKit", .{});
         },
         .windows => {
@@ -136,7 +139,7 @@ pub fn createZwindowModule(
         .optimize = optimize,
     });
     if (target.result.os.tag == .macos) {
-        zwindow_mod.addCSourceFile(.{ .file = b.path("src/macos_window.m") });
+        zwindow_mod.addCSourceFile(.{ .file = b.path("src/macos_window.m"), .flags = objc_flags });
         zwindow_mod.linkFramework("AppKit", .{});
     }
     if (target.result.os.tag == .windows) {

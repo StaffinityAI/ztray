@@ -77,6 +77,8 @@ pub const Shortcut = struct {
 pub const Item = union(enum) {
     action: ActionItem,
     separator,
+    /// Nested menu. Submenus may nest arbitrarily; their items count toward platform item limits.
+    submenu: Submenu,
 
     pub const ActionItem = struct {
         title: []const u8,
@@ -85,7 +87,16 @@ pub const Item = union(enum) {
         /// If non-null, shown in the Windows menu shortcut column instead of the default formatter.
         shortcut_display: ?[]const u8 = null,
         enabled: bool = true,
+        /// Shows a checkmark: AppKit `NSControlStateValueOn`, Win32 `MF_CHECKED`, D-BusMenu
+        /// `toggle-type` "checkmark" with `toggle-state` 1. Unchecked items have no toggle.
+        checked: bool = false,
     };
+};
+
+pub const Submenu = struct {
+    title: []const u8,
+    items: []const Item,
+    enabled: bool = true,
 };
 
 pub const Menu = struct {
@@ -98,12 +109,31 @@ pub const MenuBar = struct {
 };
 
 pub fn validateMenu(menu: Menu) error{ActionIdOutOfRange}!void {
-    for (menu.items) |item| {
+    try validateItems(menu.items);
+}
+
+/// Rejects negative action IDs in `items` and every nested submenu.
+pub fn validateItems(items: []const Item) error{ActionIdOutOfRange}!void {
+    for (items) |item| {
         switch (item) {
             .separator => {},
             .action => |action| if (action.action_id < 0) return error.ActionIdOutOfRange,
+            .submenu => |sub| try validateItems(sub.items),
         }
     }
+}
+
+/// Number of entries in `items` including every nested submenu header and descendant.
+pub fn countItems(items: []const Item) usize {
+    var n: usize = 0;
+    for (items) |item| {
+        n += 1;
+        switch (item) {
+            .submenu => |sub| n += countItems(sub.items),
+            else => {},
+        }
+    }
+    return n;
 }
 
 pub fn validateMenuBar(menu_bar: MenuBar) error{ActionIdOutOfRange}!void {
@@ -161,6 +191,44 @@ test "validateMenu accepts non-negative action IDs" {
         .items = &.{.{ .action = .{ .title = "Quit", .action_id = 0 } }},
     };
     try validateMenu(menu);
+}
+
+test "validateMenu rejects negative action IDs inside nested submenus" {
+    const menu: Menu = .{
+        .title = "Tray",
+        .items = &.{
+            .{ .action = .{ .title = "Ok", .action_id = 1 } },
+            .{ .submenu = .{ .title = "More", .items = &.{
+                .{ .submenu = .{ .title = "Deeper", .items = &.{
+                    .{ .action = .{ .title = "Bad", .action_id = -3 } },
+                } } },
+            } } },
+        },
+    };
+    try std.testing.expectError(error.ActionIdOutOfRange, validateMenu(menu));
+}
+
+test "validateMenu accepts nested submenus with valid IDs" {
+    const menu: Menu = .{
+        .title = "Tray",
+        .items = &.{.{ .submenu = .{ .title = "More", .items = &.{
+            .{ .action = .{ .title = "A", .action_id = 2, .checked = true } },
+            .separator,
+        } } }},
+    };
+    try validateMenu(menu);
+}
+
+test "countItems counts submenu headers and descendants" {
+    const items: []const Item = &.{
+        .{ .action = .{ .title = "A", .action_id = 1 } },
+        .separator,
+        .{ .submenu = .{ .title = "S", .items = &.{
+            .{ .action = .{ .title = "B", .action_id = 2 } },
+            .{ .submenu = .{ .title = "T", .items = &.{.{ .action = .{ .title = "C", .action_id = 3 } }} } },
+        } } },
+    };
+    try std.testing.expectEqual(@as(usize, 6), countItems(items));
 }
 
 test "modifierMask empty" {

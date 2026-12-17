@@ -80,13 +80,28 @@ Pass `-Dzwindow_unix_backends=x11,wayland` (default: both). Wayland support `dlo
 
 ### Lifecycle and event handling
 
-Call all zmenu, ztray, and zwindow APIs from the owning UI thread. Native backends use shared process-global state and are not safe for concurrent calls.
+Call all zmenu, ztray, and zwindow APIs from the owning UI thread. Native backends use shared process-global state and are not safe for concurrent calls. The one exception is `ztray.wake()`, which any thread may call at any time.
 
 Install a native menubar once per process. A second `zmenu.installMainMenu` call returns `error.MenuAlreadyInstalled`. Tray icons can be removed with `ztray.shutdownTray`, after which they may be installed again.
 
-Call `zmenu.pumpEvents()` or `ztray.pumpEvents()` each frame. On Windows, integrate message pumping with the framework loop; on macOS this runs a short Cocoa loop slice; on Linux it dispatches the shared session D-Bus connection.
+Drive native events in one of two ways:
 
-`pollActionId` and `pollTrayActionId` clear one pending action. If multiple actions occur before polling, the newest action replaces prior unpolled actions. Action IDs must be non-negative; Linux D-Bus menus support at most 512 flattened items and otherwise return `error.MenuTooLarge`.
+- **Frame loop:** call `zmenu.pumpEvents()` or `ztray.pumpEvents()` each frame. It handles every pending event. On Windows, integrate message pumping with the framework loop; on macOS it waits up to 50 ms for the first event; on Linux it dispatches the shared session D-Bus connection.
+- **Blocking loop (tray apps):** call `ztray.waitEvents(timeout_ms)` in a loop. It sleeps until a native event, a `ztray.wake()` from another thread, or the timeout (`null` waits without limit), then handles every pending event. An idle tray then costs no periodic wakeups. Typical use: a worker thread publishes its result, calls `ztray.wake()`, and the UI thread applies it after `waitEvents` returns. Several `wake` calls before the loop runs coalesce into one wakeup. On macOS and Windows `wake` does nothing before `installTrayIcon` or after `shutdownTray`; on Linux a wakeup is kept for the next `waitEvents`. While a macOS tray menu is open, AppKit runs its own tracking loop, so the wakeup is handled after the menu closes.
+
+```zig
+while (running) {
+    ztray.waitEvents(null);
+    if (ztray.pollTrayAction(Action)) |action| handle(action);
+    applyWorkerResults(); // published before the worker called ztray.wake()
+}
+```
+
+`ztray.setTrayIcon` swaps the icon of the installed tray and `ztray.setTrayTooltip` its tooltip (Linux: StatusNotifier `Title` and `ToolTip`), without reinstalling it. Set `template = true` (in `TrayIconOptions` or `TrayIcon`) on macOS for a monochrome template image that adapts to light and dark menu bars; other platforms ignore it.
+
+Menus may nest: an `Item` is an `.action`, a `.separator`, or a `.submenu` with its own items. Set `checked = true` on an action to show a checkmark (AppKit `NSControlStateValueOn`, Win32 `MF_CHECKED`, D-BusMenu `toggle-type` checkmark). Submenus work in the tray and native menubars on every platform and in the DVUI menubar. To change a checkmark or a submenu, call `setTrayMenu` again with the new state.
+
+`pollActionId` and `pollTrayActionId` clear one pending action. If multiple actions occur before polling, the newest action replaces prior unpolled actions. Action IDs must be non-negative, including inside submenus; Linux D-Bus menus support at most 512 flattened items (each submenu header and every nested item counts) and otherwise return `error.MenuTooLarge`.
 
 Menu titles, shortcut labels, tooltips, icon paths, and PNG bytes are copied or decoded during installation; callers may release them after the call returns. PNG icons on Windows and Linux are limited to 1024×1024 pixels and 4 MiB of decoded RGBA data.
 
